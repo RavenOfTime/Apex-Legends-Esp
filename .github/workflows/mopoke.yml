@@ -1,0 +1,150 @@
+# MopokeHQ for GitHub Actions. Save this file in the repository as
+# .github/workflows/mopoke.yml:
+#
+#   curl -fsSL -o .github/workflows/mopoke.yml https://app.mopokehq.com/ci/github.yml
+#
+# It needs one secret, MOPOKE_TOKEN (create it in MopokeHQ under CI tokens in
+# the organisation menu). Set it on the GitHub organisation to cover every
+# repository; on GitHub Free, organisation secrets reach only public
+# repositories, so set it on each private one.
+#
+# The scan runs on pushes to the default branch, on tags and on pull
+# requests, with the same mopoke CLI and scanner image as the GitLab include.
+# GitHub can't name "the default branch" in on.push, so main and master are
+# listed below: if your default branch is called something else, put its
+# name there, or pushes to it are never scanned (pull requests then report
+# that there is no baseline to compare with).
+# It never fails the workflow unless the project's merge gate is set to
+# Enforce in MopokeHQ, and then only when the merge gate fails.
+#
+# When a container image is published to this repository's packages
+# (ghcr.io), the images job reads it (mopoke images): the PHP, Node.js,
+# Python, Go and nginx it really runs, its OS packages, and which commit
+# built it. It uses the workflow's own token (packages: read below) and does
+# nothing while runtime detection is off for the organisation in MopokeHQ.
+# GitHub starts no workflow for a push made with another workflow's
+# GITHUB_TOKEN, so when your build pushes that way, run this after the push
+# in that workflow instead, in the scanner image:
+#   mopoke images
+#
+# Optional repository or organisation variables:
+#   MOPOKE_SCANNERS        which scanners run: a list like "sbom,secrets", or
+#                          removals like "-licence" (default: all of them)
+#   MOPOKE_GATE            warn: a failing merge gate never fails the workflow
+#   MOPOKE_SCANNER_IMAGE   the scanner image, when you mirror it
+# The default scanner image needs no registry login. When your mirror does,
+# add this under container: below, with the two secrets set (GitHub rejects
+# a credentials block whose values are empty, so it isn't here by default):
+#   credentials:
+#     username: ${{ secrets.MOPOKE_REGISTRY_USER }}
+#     password: ${{ secrets.MOPOKE_REGISTRY_PASSWORD }}
+#
+# To report deployments, run this after a deploy succeeds, in the scanner
+# image or wherever the mopoke CLI is installed:
+#   mopoke deploy --env production --image ghcr.io/<owner>/<repo>:<tag>
+# --image is resolved to the image's digest, which proves what runs there;
+# without it the deploy is recorded by commit.
+
+name: MopokeHQ
+
+on:
+  push:
+    branches: ['main']
+    tags: ['*']
+  pull_request:
+  registry_package:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+# Package events run on the default branch: they get their own group, per
+# package, so they never cancel a scan of that branch (or each other's).
+concurrency:
+  group: mopoke-${{ github.event_name }}-${{ github.event.registry_package.name || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    if: github.event_name != 'registry_package' && (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch || startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ${{ vars.MOPOKE_SCANNER_IMAGE || 'gitlab.boosoft.com.au:5050/mopokehq/scanner:1' }}
+    env:
+      MOPOKE_URL: https://app.mopokehq.com
+      MOPOKE_TOKEN: ${{ secrets.MOPOKE_TOKEN }}
+      MOPOKE_GATE: ${{ vars.MOPOKE_GATE }}
+      MOPOKE_SCANNERS: ${{ vars.MOPOKE_SCANNERS }}
+      MOPOKE_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      # A plain git checkout: the scanner image has git but no Node.js for
+      # JavaScript actions. Pull requests fetch more history so the secrets
+      # scan can read the pull request's own commits.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+          DEPTH: ${{ github.event_name == 'pull_request' && '100' || '1' }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraHeader="Authorization: Basic $auth" fetch -q --no-tags --depth="$DEPTH" origin "+$GITHUB_SHA:refs/remotes/origin/scan"
+          git checkout -q --detach "$GITHUB_SHA"
+      - name: Scan
+        run: |
+          if [ -z "$MOPOKE_TOKEN" ]; then
+            echo "::notice::MopokeHQ: add the MOPOKE_TOKEN secret to scan this repository"
+            exit 0
+          fi
+          # Exit 3 is a failed merge gate on an enforced project, the only
+          # thing that fails the workflow. Anything else is a warning.
+          set +e
+          mopoke scan .
+          code=$?
+          if [ "$code" -eq 3 ]; then exit 3; fi
+          if [ "$code" -ne 0 ]; then echo "::warning::MopokeHQ: part of the scan did not finish, see the log above"; fi
+          exit 0
+
+  images:
+    if: github.event_name == 'registry_package' && github.event.registry_package.package_type == 'container'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: ${{ vars.MOPOKE_SCANNER_IMAGE || 'gitlab.boosoft.com.au:5050/mopokehq/scanner:1' }}
+    env:
+      MOPOKE_URL: https://app.mopokehq.com
+      MOPOKE_TOKEN: ${{ secrets.MOPOKE_TOKEN }}
+      MOPOKE_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      # The default branch's last 25 commits, and the pushing branch's when
+      # the event names another: an image's files are compared with the
+      # commits it may have been built from.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.registry_package.package_version.target_commitish }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraHeader="Authorization: Basic $auth" fetch -q --no-tags --depth=25 origin "+$GITHUB_SHA:refs/remotes/origin/scan"
+          if [ -n "$BRANCH" ] && [ "$BRANCH" != "$MOPOKE_DEFAULT_BRANCH" ]; then
+            git -c http.extraHeader="Authorization: Basic $auth" fetch -q --no-tags --depth=25 origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || true
+          fi
+          git checkout -q --detach "$GITHUB_SHA"
+      - name: Read the image
+        run: |
+          if [ -z "$MOPOKE_TOKEN" ]; then
+            echo "::notice::MopokeHQ: add the MOPOKE_TOKEN secret to read this repository's images"
+            exit 0
+          fi
+          # mopoke images exits 0 whatever happens: problems are warnings.
+          mopoke images . || echo "::warning::MopokeHQ: the image was not read, see the log above"
